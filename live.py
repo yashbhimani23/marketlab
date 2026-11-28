@@ -1,210 +1,157 @@
-"""Strategy trades for any chart (any symbol, any intraday timeframe, any of the 39 strategies), drawn with
-entry, stop, target and result; plus the paper-trade journal of the candidate system on the indices,
-and a daily job that keeps extending the 5-minute history beyond Yahoo's 60-day window."""
+"""Live state of the sector map.
+
+- every NSE index (allIndices) every 15 s: today, week, month, year, PE, breadth
+- every Nifty 500 stock (NSE market-watch, one call) every 15 s: price, change, volume, value
+- the sector indices Yahoo carries, and the stocks of whatever sector or stock is open on the
+  page, from Yahoo's batch feed every 5 s (2-3 s behind NSE)
+- each sector index's members (NSE market-watch) once an hour
+Every 5 minutes the sectors' moves are recorded, so the day can be replayed and each bubble
+can show where it was 30 minutes ago."""
 import json
 import threading
 import time
 import urllib.parse
+from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
 
-from sm import market as M
-from . import bars as B
-from . import features as F
-from .engine import cost_frac, trend_mask, windows
-from .report import CANDIDATE
-from .strategies import STRATEGIES
+from . import market as M
+from . import universe as U
 
-RANGE = {"1m": "5d", "5m": "60d", "15m": "60d", "60m": "730d"}
-TFMIN = {"1m": 1, "5m": 5, "15m": 15, "60m": 60}
-EXITS = {"rr15": 1.5, "rr2": 2.0, "rr3": 3.0, "trail": None, "eod": None}
-_CACHE, _LOCK = {}, threading.Lock()
-JOURNAL = M.DATA / "paper_journal.json"
-PAPER_SYMS = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"]
+SPARK = "https://query2.finance.yahoo.com/v7/finance/spark?symbols={}&range=1d&interval=1m"
+DAYS = M.DATA / "days"
+DAYS.mkdir(exist_ok=True)
+S = {"indices": {}, "stocks": {}, "members": {}, "spark": {}, "focus": [], "focus_until": 0, "day": {"snaps": []},
+     "time": None, "errors": 0, "slow_until": 0}
+LOCK = threading.Lock()
 
 
-def bars(sym, tf):
-    """Cached history merged with a fresh Yahoo pull (30 s memo)."""
-    key = (sym, tf)
-    with _LOCK:
-        hit = _CACHE.get(key)
-        if hit and time.time() - hit[0] < 30:
-            return hit[1]
-    y = urllib.parse.quote(B.yahoo(sym))
-    d = M.get_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{y}?interval={tf}&range={RANGE[tf]}", 20)["chart"]["result"][0]
-    o = d["indicators"]["quote"][0]
-    df = pd.DataFrame({k: o[k] for k in ("open", "high", "low", "close", "volume")},
-                      index=pd.to_datetime(d["timestamp"], unit="s", utc=True).tz_convert(M.IST)).dropna(subset=["open", "high", "low", "close"])
-    df["volume"] = df["volume"].fillna(0)
-    t = df.index.hour * 60 + df.index.minute
-    df = df[(t >= 555) & (t < 930)]
-    old = B.load(sym, tf) if tf in ("5m", "60m") else None
-    if old is not None:
-        df = pd.concat([old, df])
-        df = df[~df.index.duplicated(keep="last")].sort_index()
-    with _LOCK:
-        _CACHE[key] = (time.time(), df)
-    return df
+def all_indices():
+    d = M.get_json("https://www.nseindia.com/api/allIndices")
+    out = {}
+    for r in d["data"]:
+        f = lambda k: U._f(r.get(k))
+        last, wk = f("last"), f("oneWeekAgoVal")
+        out[r["index"]] = {"name": r["index"], "last": last, "pct": f("percentChange"), "chg": f("variation"), "prev": f("previousClose"),
+                           "w1": round((last / wk - 1) * 100, 2) if last and wk else None, "m1": f("perChange30d"), "y1": f("perChange365d"),
+                           "pe": f("pe"), "adv": f("advances"), "dec": f("declines"), "high52": f("yearHigh"), "low52": f("yearLow"),
+                           "open": f("open")}
+    return out
 
 
-def daily(sym):
-    p = B.path(sym, "1d")
-    if not p.exists() or time.time() - p.stat().st_mtime > 18 * 3600:
+def watch(index):
+    q = urllib.parse.quote(index)
+    d = M.get_json(f"https://www.nseindia.com/api/NextApi/apiClient/marketWatchApi?functionName=getIndicesData&symbol={q}")["data"]["data"]
+    return {r["symbol"]: {"sym": r["symbol"], "ltp": r.get("lastPrice"), "pct": r.get("pChange"), "prev": r.get("previousClose"),
+                          "open": r.get("open"), "high": r.get("dayHigh"), "low": r.get("dayLow"), "volume": r.get("totalTradedVolume") or 0,
+                          "value_cr": round((r.get("totalTradedValue") or 0) / 1e7, 2), "ffmc": r.get("ffmc") or 0,
+                          "high52": r.get("yearHigh"), "low52": r.get("yearLow"), "name": (r.get("companyName") or r["symbol"]).title()}
+            for r in d if r.get("series") == "EQ"}
+
+
+def spark(symbols):
+    out = {}
+    for i in range(0, len(symbols), 20):
         try:
-            B.save(sym, "1d", B.download(sym, "1d"))
-        except Exception:
-            pass
-    return B.load(sym, "1d")
-
-
-def _features(sym, tf):
-    df = bars(sym, tf)
-    if df is None or len(df) < 60:
-        return None
-    tfm = TFMIN[tf]
-    ix = None
-    if sym != "NIFTY" and sym not in B.INDICES:
-        try:
-            n = bars("NIFTY", tf)
-            nf = F.build(n, daily("NIFTY"), tfm, None, 1)
-            nfm = F.build(F.mirror(n), F.mirror(daily("NIFTY")), tfm, None, -1)
-            ix = (F.index_context(nf), F.index_context(nfm))
-        except Exception:
-            ix = None
-    dly = daily(sym)
-    f = F.build(df, dly, tfm, ix[0] if ix else None, 1)
-    fm = F.build(F.mirror(df), F.mirror(dly) if dly is not None else None, tfm, ix[1] if ix else None, -1)
-    return f, fm
-
-
-def _walk(g, ie, s, e, r, xe, mode):
-    """Bar-by-bar exit of one long (on g's orientation): returns (exit bar, exit price, reason, target)."""
-    H, L, C, O, A = g["h"], g["l"], g["c"], g["o"], g["atr"]
-    rr = EXITS[mode]
-    tgt = e + rr * r if rr else None
-    stop, peak = s, e
-    for j in range(ie, xe + 1):
-        if L[j] <= stop:
-            px = min(stop, O[j]) if j > ie else stop
-            return j, px, "trail stop" if stop > s else "stop", tgt
-        if tgt is not None and H[j] >= tgt:
-            return j, tgt, "target", tgt
-        if mode == "trail":
-            peak = max(peak, H[j])
-            if peak >= e + r:
-                stop = max(stop, e)
-            stop = max(stop, peak - 2.5 * A[j])
-    return xe, C[xe], "15:15 exit", tgt
-
-
-def chart_trades(sym, tf="5m", strat=None, trend=None, exit_mode=None, max_cost_r=0.2):
-    if tf not in TFMIN:
-        return {"trades": [], "note": "Trades are intraday: open the 1m, 5m, 15m or 1H chart."}
-    cand = strat in (None, "", "candidate")
-    strat = CANDIDATE["strat"] if cand else strat
-    trend = trend or (CANDIDATE["trend"] if cand else "DI")
-    exit_mode = exit_mode or (CANDIDATE["exit"] if cand else "rr2")
-    fn = STRATEGIES.get(strat)
-    if fn is None:
-        return {"error": f"unknown strategy {strat}"}
-    p = _features(sym, tf)
-    if p is None:
-        return {"trades": [], "note": "Not enough bars."}
-    cost = cost_frac(sym)
-    out = []
-    for side, g in ((1, p[0]), (-1, p[1])):
-        entry_ok, exit_idx = windows(g)
-        sig, stop = fn(g)
-        sig = np.asarray(sig, bool) & entry_ok & trend_mask(g, trend)
-        taken = set()
-        for i in np.nonzero(sig)[0]:
-            ie = i + 1
-            d = g["day"][i]
-            if d in taken:
-                continue
-            last_bar = ie >= g["n"]
-            if not last_bar and g["day"][ie] != d:
-                continue
-            s = stop[i]
-            if not np.isfinite(s):
-                continue
-            if last_bar:          # signal on the newest closed bar: the trade starts at the next open
-                e = g["c"][i]
-                r = e - s
-                if r <= 0 or cost * abs(e) / r > max_cost_r:
-                    continue
-                tgt = e + EXITS[exit_mode] * r if EXITS[exit_mode] else None
-                out.append({"side": side, "t_in": int(g["ts"][i]) + TFMIN[tf] * 60, "p_in": round(side * e, 2), "stop": round(side * s, 2),
-                            "target": round(side * tgt, 2) if tgt else None, "status": "SIGNAL", "reason": "enter at next open"})
-                continue
-            e = g["o"][ie]
-            r = e - s
-            if r <= 0 or cost * abs(e) / r > max_cost_r:
-                continue
-            xe = exit_idx[d]
-            if xe < ie:
-                continue
-            taken.add(d)
-            today_open = xe >= g["n"] - 1 and g["mins"][g["n"] - 1] + TFMIN[tf] < 915
-            j, px, why, tgt = _walk(g, ie, s, e, r, min(xe, g["n"] - 1), exit_mode)
-            gross = (px - e) / r
-            net = gross - cost * abs(e) / r
-            live = today_open and why == "15:15 exit"
-            out.append({"side": side, "t_in": int(g["ts"][ie]), "p_in": round(side * e, 2), "stop": round(side * s, 2),
-                        "target": round(side * tgt, 2) if tgt else None, "t_out": int(g["ts"][j]), "p_out": round(side * px, 2),
-                        "R": round(float(net), 2), "gross": round(float(gross), 2), "reason": "open" if live else why,
-                        "status": "OPEN" if live else "CLOSED", "risk_pct": round(r / abs(e) * 100, 2)})
-    out.sort(key=lambda x: x["t_in"])
-    closed = [x["R"] for x in out if x["status"] == "CLOSED"]
-    summ = {"n": len(closed), "win": round(100 * np.mean([r > 0 for r in closed]), 1) if closed else None,
-            "avgR": round(float(np.mean(closed)), 3) if closed else None, "totR": round(float(np.sum(closed)), 1) if closed else 0}
-    return {"sym": sym, "tf": tf, "strat": strat, "trend": trend, "exit": exit_mode, "candidate": cand,
-            "cost_pct": round(cost * 100, 3), "trades": out, "summary": summ}
-
-
-# ----------------------------------------------------------------------------- paper journal
-def journal():
-    try:
-        return json.loads(JOURNAL.read_text())
-    except Exception:
-        return {"trades": []}
-
-
-def paper_tick():
-    j = journal()
-    seen = {(x["sym"], x["t_in"], x["side"]): x for x in j["trades"]}
-    for sym in PAPER_SYMS:
-        try:
-            r = chart_trades(sym, "5m")
-        except Exception:
+            d = json.loads(M.get(SPARK.format(",".join(urllib.parse.quote(s) for s in symbols[i:i + 20]))))
+        except Exception as e:
+            S["errors"] += 1
+            if "429" in str(e):
+                S["slow_until"] = time.time() + 120
+                break
             continue
-        today = pd.Timestamp.now(tz=M.IST).normalize().timestamp()
-        for t in r.get("trades", []):
-            if t["t_in"] < today - 86400 * 3 or t["status"] == "SIGNAL":
+        for res in d["spark"]["result"]:
+            r = (res.get("response") or [None])[0]
+            if not r or not r.get("timestamp"):
                 continue
-            k = (sym, t["t_in"], t["side"])
-            seen[k] = {**seen.get(k, {}), **t, "sym": sym, "logged": seen.get(k, {}).get("logged") or int(time.time())}
-    j["trades"] = sorted(seen.values(), key=lambda x: x["t_in"])
-    j["updated"] = int(time.time())
-    JOURNAL.write_text(json.dumps(j))
-    return j
+            m = r["meta"]
+            cl = pd.Series(r["indicators"]["quote"][0]["close"], index=pd.to_datetime(r["timestamp"], unit="s", utc=True)).dropna()
+            out[res["symbol"]] = {"ltp": m.get("regularMarketPrice"), "prev": m.get("chartPreviousClose"), "time": m.get("regularMarketTime"),
+                                  "closes": cl}
+        time.sleep(0.08)
+    return out
+
+
+def focus(syms):
+    """The page asks for these stocks to be refreshed every few seconds (the open sector or stock)."""
+    S["focus"] = [s for s in syms if s in U.U["list"]][:120]
+    S["focus_until"] = time.time() + 60
+
+
+def price(sym):
+    """Best live price for a stock: Yahoo (seconds old) if it is being watched, else NSE (a minute)."""
+    st = S["stocks"].get(sym) or {}
+    y = S["spark"].get(sym + ".NS")
+    if y and y["ltp"] and time.time() - (y.get("time") or 0) < 120:
+        prev = st.get("prev") or y["prev"]
+        return {**st, "ltp": y["ltp"], "pct": round((y["ltp"] / prev - 1) * 100, 2) if prev else st.get("pct"), "live": True}
+    return st
+
+
+def index_value(name):
+    """An index's level and move, Yahoo-fresh when Yahoo carries it."""
+    ix = dict(S["indices"].get(name) or {})
+    y = U.YAHOO.get(name)
+    g = S["spark"].get(y) if y else None
+    if g and g["ltp"] and g["prev"]:
+        ix.update(last=round(g["ltp"], 2), pct=round((g["ltp"] / g["prev"] - 1) * 100, 2), live=True)
+    return ix
+
+
+def record():
+    """Every 5 minutes: each sector's move, for the replay and the 30-minute tails."""
+    m = M.minute_now()
+    if not (0 <= m <= 375):
+        return
+    d = S["day"]
+    if d["snaps"] and d["snaps"][-1]["m"] > m - 5:
+        return
+    snap = {"m": m, "nifty": index_value("NIFTY 50").get("pct"), "sec": {}}
+    for sec in U.SECTORS:
+        v = index_value(sec["index"]).get("pct")
+        if v is not None:
+            snap["sec"][sec["name"]] = v
+    d["snaps"].append(snap)
+    (DAYS / f"{M.now_ist().date()}.json").write_text(json.dumps(d))
 
 
 def run(log=print):
-    last_extend = None
+    last = {"idx": 0, "watch": 0, "members": 0, "fast": 0, "day": None}
     while True:
         try:
-            now = M.now_ist()
-            mins = now.hour * 60 + now.minute
-            if now.weekday() < 5 and 555 <= mins <= 935:
-                paper_tick()
-            if now.weekday() < 5 and mins >= 960 and last_extend != now.date():
-                last_extend = now.date()
-                syms = [s for s in sorted(p.stem for p in (B.ROOT / "5m").glob("*.pkl"))]
-                log(f"extending 5-minute history for {len(syms)} symbols")
-                B.fetch_all(syms, tfs=("5m", "60m", "1d"), fresh_hours=10, log=lambda m: None)
-                log("history extended")
+            today = M.now_ist().date()
+            if last["day"] != today:
+                p = DAYS / f"{today}.json"
+                S["day"] = json.loads(p.read_text()) if p.exists() else {"snaps": []}
+                last["day"] = today
+            live = M.is_open()
+            if time.time() - last["idx"] >= (15 if live else 300):
+                S["indices"] = all_indices() or S["indices"]
+                last["idx"] = time.time()
+            if time.time() - last["watch"] >= (15 if live else 300):
+                S["stocks"] = watch("NIFTY 500") or S["stocks"]
+                last["watch"] = time.time()
+            if time.time() - last["members"] >= 3600:
+                mem = {}
+                for sec in U.SECTORS:
+                    try:
+                        mem[sec["index"]] = watch(sec["index"])
+                    except Exception:
+                        pass
+                    time.sleep(0.3)
+                S["members"] = mem or S["members"]
+                last["members"] = time.time()
+            if time.time() > S["slow_until"] and (live or time.time() - last["fast"] > 300):
+                ys = list(dict.fromkeys(U.YAHOO.values()))
+                if time.time() < S["focus_until"]:
+                    ys += [s + ".NS" for s in S["focus"]]
+                got = spark(ys)
+                with LOCK:
+                    S["spark"].update(got)
+                last["fast"] = time.time()
+            record()
+            S["time"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         except Exception as e:
-            log(f"lab loop error: {e}")
-        time.sleep(60)
+            log(f"live: {e}")
+        time.sleep(5 if M.is_open() else 30)
